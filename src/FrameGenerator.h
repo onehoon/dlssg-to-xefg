@@ -96,6 +96,8 @@ private:
 	void LogVulkanEvaluation(const char* outcome, bool pairValid);
 	void RecordVulkanOutcome(InterpolateResult result, bool pairValid);
 	void MarkVulkanTransition(const char* reason);
+	void LogVulkanOutcomeSummary(const char* reason);
+	void MaybeLogPeriodicVulkanOutcomeSummary();
 
 	ComPtr<ID3D12Device> device;
 	uint32_t featureId;
@@ -118,6 +120,7 @@ private:
 	uint64_t warningFallbackCount = 0;
 	uint64_t failedCount = 0;
 	uint64_t interpolationDisabledCount = 0;
+	uint64_t invalidParameterCount = 0;
 	uint32_t lastWarningResult = 0;
 	uint32_t lastErrorResult = 0;
 	bool hasWarningResult = false;

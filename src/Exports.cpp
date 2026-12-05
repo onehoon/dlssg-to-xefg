@@ -18,6 +18,8 @@ struct FeatureHandle : NGXHandle
 	std::shared_ptr<FrameGenerator> generator;
 };
 
+static uint64_t VulkanRetireDelay();
+
 static NGXResult Init()
 {
 	static const bool logged = []
@@ -38,7 +40,10 @@ static NGXResult CreateFrameGenerator(ID3D12Device* device, NGXHandle** handle, 
 	// The XeFG context is created on the first evaluation, once the resources are known
 	*handle = new FeatureHandle{ { id }, std::make_shared<FrameGenerator>(device, id, vulkan) };
 	if (vulkan)
+	{
 		Log::Info("Vulkan feature {} created", id);
+		VulkanRetireDelay();
+	}
 
 	return NGX_SUCCESS;
 }
@@ -48,20 +53,21 @@ static uint64_t VulkanRetireDelay()
 	static const uint64_t delay = []
 		{
 			char value[32]{};
+			SetLastError(ERROR_SUCCESS);
 			const DWORD length = GetEnvironmentVariableA("DLSSG_TO_XEFG_VK_RETIRE_DELAY", value, (DWORD)sizeof(value));
-			if (!length)
+			if (!length && GetLastError() == ERROR_ENVVAR_NOT_FOUND)
 			{
-				Log::Info("Vulkan retired-generator delay: {} evaluations (default)", DeferredDestroy::Delay);
-				return DeferredDestroy::Delay;
+				Log::Info("Vulkan retired-generator delay: 128 evaluations (experimental test default)");
+				return uint64_t{ 128 };
 			}
 
-			if (length < sizeof(value) - 1 && std::string_view(value) == "128")
+			if (length && length < sizeof(value) && std::string_view(value) == "128")
 			{
 				Log::Info("Vulkan retired-generator delay: 128 evaluations (DLSSG_TO_XEFG_VK_RETIRE_DELAY=128; experiment)");
 				return uint64_t{ 128 };
 			}
 
-			if (length < sizeof(value) - 1 && std::string_view(value) == "32")
+			if (length && length < sizeof(value) && std::string_view(value) == "32")
 			{
 				Log::Info("Vulkan retired-generator delay: 32 evaluations (DLSSG_TO_XEFG_VK_RETIRE_DELAY=32)");
 				return DeferredDestroy::Delay;

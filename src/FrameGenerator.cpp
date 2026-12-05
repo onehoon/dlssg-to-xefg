@@ -52,10 +52,7 @@ FrameGenerator::~FrameGenerator()
 	if (vulkan)
 	{
 		context.reset();
-		Log::Info("Vulkan feature {} generator destroyed after {} evaluations (interpolated {}, fallbacks: no context {}, "
-			"no pair {}, XeFG warning {}, failed {}, interpolation disabled {})", featureId, evaluationCount,
-			interpolatedCount, noContextFallbackCount, missingPairFallbackCount, warningFallbackCount, failedCount,
-			interpolationDisabledCount);
+		LogVulkanOutcomeSummary("destruction");
 	}
 }
 
@@ -70,6 +67,24 @@ void FrameGenerator::OnVulkanFeatureRelease(uint64_t retireDelay)
 	else
 		Log::Info("Vulkan feature {} released without an Evaluate call; retiring generator for {} evaluations", featureId,
 			retireDelay);
+	LogVulkanOutcomeSummary("release");
+}
+
+void FrameGenerator::LogVulkanOutcomeSummary(const char* reason)
+{
+	if (!vulkan)
+		return;
+
+	Log::Info("Vulkan feature {} {} summary: Evaluate {}, Execute-recorded {}, real-frame fallbacks [no context {}, "
+		"missing pair {}, XeFG warning {}, failed {}], interpolation-disabled {}, invalid-parameter returns {}",
+		featureId, reason, evaluationCount, interpolatedCount, noContextFallbackCount, missingPairFallbackCount,
+		warningFallbackCount, failedCount, interpolationDisabledCount, invalidParameterCount);
+}
+
+void FrameGenerator::MaybeLogPeriodicVulkanOutcomeSummary()
+{
+	if (vulkan && evaluationCount && evaluationCount % 300 == 0)
+		LogVulkanOutcomeSummary("periodic");
 }
 
 void FrameGenerator::MarkVulkanTransition(const char* reason)
@@ -151,11 +166,7 @@ void FrameGenerator::RecordVulkanOutcome(InterpolateResult result, bool pairVali
 	}
 
 	LogVulkanEvaluation(outcome, pairValid);
-	if (evaluationCount % 300 == 0)
-		Log::Info("Vulkan feature {} aggregate at eval {}: Execute-recorded {}, real-frame fallbacks [no context {}, "
-			"missing pair {}, XeFG warning {}, failed {}], interpolation-disabled {}", featureId, evaluationCount,
-			interpolatedCount, noContextFallbackCount, missingPairFallbackCount, warningFallbackCount, failedCount,
-			interpolationDisabledCount);
+	MaybeLogPeriodicVulkanOutcomeSummary();
 }
 
 static void XeFGLogCallback(const char* message, xefgd_logging_level_t level, void*)
@@ -845,7 +856,10 @@ NGXResult FrameGenerator::Evaluate(ID3D12GraphicsCommandList* cmdList, const NGX
 	if (!backbuffer || !output)
 	{
 		Log::Error("Missing backbuffer or output");
+		if (vulkan)
+			++invalidParameterCount;
 		LogVulkanEvaluation("evaluation returned invalid parameter: missing backbuffer or output", context && context->pairValid);
+		MaybeLogPeriodicVulkanOutcomeSummary();
 		return NGX_FAIL_INVALID_PARAMETER;
 	}
 
@@ -866,11 +880,7 @@ NGXResult FrameGenerator::Evaluate(ID3D12GraphicsCommandList* cmdList, const NGX
 		if (context)
 			context->pairValid = false;
 		LogVulkanEvaluation("interpolation disabled: early return; no interpolated-output copy", false);
-		if (vulkan && evaluationCount % 300 == 0)
-			Log::Info("Vulkan feature {} aggregate at eval {}: Execute-recorded {}, real-frame fallbacks [no context {}, "
-				"missing pair {}, XeFG warning {}, failed {}], interpolation-disabled {}", featureId, evaluationCount,
-				interpolatedCount, noContextFallbackCount, missingPairFallbackCount, warningFallbackCount, failedCount,
-				interpolationDisabledCount);
+		MaybeLogPeriodicVulkanOutcomeSummary();
 
 		return NGX_SUCCESS;
 	}
@@ -879,8 +889,11 @@ NGXResult FrameGenerator::Evaluate(ID3D12GraphicsCommandList* cmdList, const NGX
 		!params.GetOr<ID3D12Resource*>("DLSSG.MVecs", nullptr))
 	{
 		Log::Error("Missing depth or motion vectors");
+		if (vulkan)
+			++invalidParameterCount;
 		LogVulkanEvaluation("evaluation returned invalid parameter: missing depth or motion vectors",
 			context && context->pairValid);
+		MaybeLogPeriodicVulkanOutcomeSummary();
 		return NGX_FAIL_INVALID_PARAMETER;
 	}
 
