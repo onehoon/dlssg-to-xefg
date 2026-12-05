@@ -30,12 +30,15 @@ static NGXResult Init()
 	return XeFG::Load() ? NGX_SUCCESS : NGX_FAIL_FEATURE_NOT_SUPPORTED;
 }
 
-static NGXResult CreateFrameGenerator(ID3D12Device* device, NGXHandle** handle)
+static NGXResult CreateFrameGenerator(ID3D12Device* device, NGXHandle** handle, bool vulkan = false)
 {
 	static std::atomic_uint32_t nextId = 1;
+	const auto id = nextId++;
 
 	// The XeFG context is created on the first evaluation, once the resources are known
-	*handle = new FeatureHandle{ { nextId++ }, std::make_shared<FrameGenerator>(device) };
+	*handle = new FeatureHandle{ { id }, std::make_shared<FrameGenerator>(device, id, vulkan) };
+	if (vulkan)
+		Log::Info("Vulkan feature {} created", id);
 
 	return NGX_SUCCESS;
 }
@@ -286,7 +289,7 @@ NGX_EXPORT NGXResult NVSDK_NGX_VULKAN_CreateFeature1(VkDevice, VkCommandBuffer c
 	if (!vulkanDevice)
 		return NGX_FAIL_PLATFORM_ERROR;
 
-	return CreateFrameGenerator(vulkanDevice.Get(), handle);
+	return CreateFrameGenerator(vulkanDevice.Get(), handle, true);
 }
 
 NGX_EXPORT NGXResult NVSDK_NGX_VULKAN_CreateFeature(VkCommandBuffer cmdBuffer, uint32_t feature, NGXParameter* params,
