@@ -18,6 +18,8 @@ struct FeatureHandle : NGXHandle
 	std::shared_ptr<FrameGenerator> generator;
 };
 
+static uint64_t VulkanRetireDelay();
+
 static NGXResult Init()
 {
 	static const bool logged = []
@@ -30,12 +32,65 @@ static NGXResult Init()
 	return XeFG::Load() ? NGX_SUCCESS : NGX_FAIL_FEATURE_NOT_SUPPORTED;
 }
 
-static NGXResult CreateFrameGenerator(ID3D12Device* device, NGXHandle** handle)
+static NGXResult CreateFrameGenerator(ID3D12Device* device, NGXHandle** handle, bool vulkan = false)
 {
 	static std::atomic_uint32_t nextId = 1;
+	const auto id = nextId++;
 
 	// The XeFG context is created on the first evaluation, once the resources are known
-	*handle = new FeatureHandle{ { nextId++ }, std::make_shared<FrameGenerator>(device) };
+	*handle = new FeatureHandle{ { id }, std::make_shared<FrameGenerator>(device, id, vulkan) };
+	if (vulkan)
+	{
+		Log::Info("Vulkan feature {} created", id);
+		VulkanRetireDelay();
+	}
+
+	return NGX_SUCCESS;
+}
+
+static uint64_t VulkanRetireDelay()
+{
+	static const uint64_t delay = []
+		{
+			char value[32]{};
+			SetLastError(ERROR_SUCCESS);
+			const DWORD length = GetEnvironmentVariableA("DLSSG_TO_XEFG_VK_RETIRE_DELAY", value, (DWORD)sizeof(value));
+			if (!length && GetLastError() == ERROR_ENVVAR_NOT_FOUND)
+			{
+				Log::Info("Vulkan retired-generator delay: 128 evaluations (experimental test default)");
+				return uint64_t{ 128 };
+			}
+
+			if (length && length < sizeof(value) && std::string_view(value) == "128")
+			{
+				Log::Info("Vulkan retired-generator delay: 128 evaluations (DLSSG_TO_XEFG_VK_RETIRE_DELAY=128; experiment)");
+				return uint64_t{ 128 };
+			}
+
+			if (length && length < sizeof(value) && std::string_view(value) == "32")
+			{
+				Log::Info("Vulkan retired-generator delay: 32 evaluations (DLSSG_TO_XEFG_VK_RETIRE_DELAY=32)");
+				return DeferredDestroy::Delay;
+			}
+
+			Log::Warn("Vulkan retired-generator delay setting is invalid or unsupported; using {} evaluations",
+				DeferredDestroy::Delay);
+			return DeferredDestroy::Delay;
+		}();
+	return delay;
+}
+
+static NGXResult ReleaseFeature(NGXHandle* handle, bool vulkan)
+{
+	if (!handle)
+		return NGX_FAIL_INVALID_PARAMETER;
+
+	auto feature = static_cast<FeatureHandle*>(handle);
+	const auto delay = vulkan ? VulkanRetireDelay() : DeferredDestroy::Delay;
+	if (vulkan)
+		feature->generator->OnVulkanFeatureRelease(delay);
+	DeferredDestroy::Add(std::move(feature->generator), delay);
+	delete feature;
 
 	return NGX_SUCCESS;
 }
@@ -99,14 +154,7 @@ NGX_EXPORT NGXResult NVSDK_NGX_D3D12_CreateFeature(ID3D12GraphicsCommandList* cm
 
 NGX_EXPORT NGXResult NVSDK_NGX_D3D12_ReleaseFeature(NGXHandle* handle)
 {
-	if (!handle)
-		return NGX_FAIL_INVALID_PARAMETER;
-
-	auto feature = static_cast<FeatureHandle*>(handle);
-	DeferredDestroy::Add(std::move(feature->generator));
-	delete feature;
-
-	return NGX_SUCCESS;
+	return ReleaseFeature(handle, false);
 }
 
 NGX_EXPORT NGXResult NVSDK_NGX_D3D12_EvaluateFeature(ID3D12GraphicsCommandList* cmdList, const NGXHandle* handle,
@@ -286,7 +334,7 @@ NGX_EXPORT NGXResult NVSDK_NGX_VULKAN_CreateFeature1(VkDevice, VkCommandBuffer c
 	if (!vulkanDevice)
 		return NGX_FAIL_PLATFORM_ERROR;
 
-	return CreateFrameGenerator(vulkanDevice.Get(), handle);
+	return CreateFrameGenerator(vulkanDevice.Get(), handle, true);
 }
 
 NGX_EXPORT NGXResult NVSDK_NGX_VULKAN_CreateFeature(VkCommandBuffer cmdBuffer, uint32_t feature, NGXParameter* params,
@@ -295,7 +343,7 @@ NGX_EXPORT NGXResult NVSDK_NGX_VULKAN_CreateFeature(VkCommandBuffer cmdBuffer, u
 	return NVSDK_NGX_VULKAN_CreateFeature1(vulkanInfo.device, cmdBuffer, feature, params, handle);
 }
 
-NGX_EXPORT NGXResult NVSDK_NGX_VULKAN_ReleaseFeature(NGXHandle* handle) { return NVSDK_NGX_D3D12_ReleaseFeature(handle); }
+NGX_EXPORT NGXResult NVSDK_NGX_VULKAN_ReleaseFeature(NGXHandle* handle) { return ReleaseFeature(handle, true); }
 
 NGX_EXPORT NGXResult NVSDK_NGX_VULKAN_EvaluateFeature(VkCommandBuffer cmdBuffer, const NGXHandle* handle,
 	NGXParameter* params, void*)

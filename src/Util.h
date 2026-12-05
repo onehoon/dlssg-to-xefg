@@ -27,10 +27,10 @@ namespace DeferredDestroy
 	inline std::vector<Entry>& entries = *new std::vector<Entry>;
 	inline uint64_t evaluations = 0;
 
-	inline void Add(std::shared_ptr<void> object)
+	inline void Add(std::shared_ptr<void> object, uint64_t delay = Delay)
 	{
 		std::scoped_lock lock(mutex);
-		entries.push_back({ evaluations + Delay, std::move(object) });
+		entries.push_back({ evaluations + delay, std::move(object) });
 	}
 
 	inline void Collect(bool all = false)

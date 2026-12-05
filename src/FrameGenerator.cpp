@@ -34,9 +34,139 @@ FrameGenerator::Context::~Context()
 {
 	if (handle)
 	{
-		if (auto result = XeFG::Destroy(handle); result != XEFGD_RESULT_SUCCESS)
-			Log::Warn("XeFG Destroy error: {}", result);
+		const auto result = XeFG::Destroy(handle);
+		if (logLifecycle && result == XEFGD_RESULT_SUCCESS)
+			Log::Info("Vulkan feature {} XeFG context destroyed", featureId);
+		if (result != XEFGD_RESULT_SUCCESS)
+		{
+			if (logLifecycle)
+				Log::Warn("Vulkan feature {} XeFG Destroy returned {}", featureId, result);
+			else
+				Log::Warn("XeFG Destroy error: {}", result);
+		}
 	}
+}
+
+FrameGenerator::~FrameGenerator()
+{
+	if (vulkan)
+	{
+		context.reset();
+		LogVulkanOutcomeSummary("destruction");
+	}
+}
+
+void FrameGenerator::OnVulkanFeatureRelease(uint64_t retireDelay)
+{
+	if (!vulkan)
+		return;
+
+	if (lastEvaluationTime)
+		Log::Info("Vulkan feature {} released after {} evaluations; last Evaluate was {} ms ago; retiring generator for "
+			"{} evaluations", featureId, evaluationCount, GetTickCount64() - lastEvaluationTime, retireDelay);
+	else
+		Log::Info("Vulkan feature {} released without an Evaluate call; retiring generator for {} evaluations", featureId,
+			retireDelay);
+	LogVulkanOutcomeSummary("release");
+}
+
+void FrameGenerator::LogVulkanOutcomeSummary(const char* reason)
+{
+	if (!vulkan)
+		return;
+
+	Log::Info("Vulkan feature {} {} summary: Evaluate {}, Execute-recorded {}, real-frame fallbacks [no context {}, "
+		"missing pair {}, XeFG warning {}, failed {}], interpolation-disabled {}, invalid-parameter returns {}",
+		featureId, reason, evaluationCount, interpolatedCount, noContextFallbackCount, missingPairFallbackCount,
+		warningFallbackCount, failedCount, interpolationDisabledCount, invalidParameterCount);
+}
+
+void FrameGenerator::MaybeLogPeriodicVulkanOutcomeSummary()
+{
+	if (vulkan && evaluationCount && evaluationCount % 300 == 0)
+		LogVulkanOutcomeSummary("periodic");
+}
+
+void FrameGenerator::MarkVulkanTransition(const char* reason)
+{
+	if (!vulkan)
+		return;
+
+	diagnosticEvaluations = 3;
+	Log::Info("Vulkan feature {} diagnostic window: {}", featureId, reason);
+}
+
+void FrameGenerator::BeginVulkanEvaluation(const NGXParameter& params)
+{
+	if (!vulkan)
+		return;
+
+	const auto now = GetTickCount64();
+	if (lastEvaluationTime && now - lastEvaluationTime >= 1000)
+		Log::Info("Vulkan feature {} Evaluate resumed after {} ms without evaluations", featureId,
+			now - lastEvaluationTime);
+	lastEvaluationTime = now;
+	++evaluationCount;
+
+	const auto multiFrameCount = params.GetOr<uint32_t>("DLSSG.MultiFrameCount", 1);
+	currentMultiFrameIndex = params.GetOr<uint32_t>("DLSSG.MultiFrameIndex", 1);
+	const auto enableInterp = params.GetOr<uint32_t>("DLSSG.EnableInterp", 1);
+	const auto reset = params.GetOr<uint32_t>("DLSSG.Reset", 0);
+	if (!hasVulkanEvaluation)
+		MarkVulkanTransition("first Evaluate after feature creation");
+	else if (multiFrameCount != lastMultiFrameCount || enableInterp != lastEnableInterp || (reset && !lastReset))
+		MarkVulkanTransition("multiplier, interpolation, or reset transition");
+
+	lastMultiFrameCount = multiFrameCount;
+	lastEnableInterp = enableInterp;
+	lastReset = reset;
+	hasVulkanEvaluation = true;
+}
+
+void FrameGenerator::LogVulkanEvaluation(const char* outcome, bool pairValid)
+{
+	if (!vulkan || !diagnosticEvaluations)
+		return;
+
+	const auto count = std::clamp(lastMultiFrameCount, 1u, MaxFrames);
+	Log::Info("Vulkan feature {} eval {}: raw MultiFrameCount={}, MultiFrameIndex={}, multiplier={}x, "
+		"EnableInterp={}, Reset={}, capturedPairValid={}, outcome={}", featureId, evaluationCount,
+		lastMultiFrameCount, currentMultiFrameIndex, count + 1, lastEnableInterp, lastReset, pairValid, outcome);
+	--diagnosticEvaluations;
+}
+
+void FrameGenerator::RecordVulkanOutcome(InterpolateResult result, bool pairValid)
+{
+	if (!vulkan)
+		return;
+
+	const char* outcome = "real-frame copy fallback: unknown";
+	switch (result)
+	{
+	case InterpolateResult::Interpolated:
+		++interpolatedCount;
+		outcome = "XeFG Execute returned success; interpolation command recording accepted (GPU completion/presentation unverified)";
+		break;
+	case InterpolateResult::NoContext:
+		++noContextFallbackCount;
+		outcome = "real-frame copy fallback: no context";
+		break;
+	case InterpolateResult::MissingPair:
+		++missingPairFallbackCount;
+		outcome = "real-frame copy fallback: no valid captured pair";
+		break;
+	case InterpolateResult::Warning:
+		++warningFallbackCount;
+		outcome = "real-frame copy fallback: XeFG warning";
+		break;
+	case InterpolateResult::Failed:
+		++failedCount;
+		outcome = "real-frame copy fallback: XeFG failure";
+		break;
+	}
+
+	LogVulkanEvaluation(outcome, pairValid);
+	MaybeLogPeriodicVulkanOutcomeSummary();
 }
 
 static void XeFGLogCallback(const char* message, xefgd_logging_level_t level, void*)
@@ -444,6 +574,8 @@ static WaveMatrix::Path PickWaveMatrix(ID3D12Device* device, int32_t model)
 bool FrameGenerator::CreateContext()
 {
 	auto newContext = std::make_shared<Context>();
+	newContext->featureId = featureId;
+	newContext->logLifecycle = vulkan;
 
 	// XeFG reads the adapter's vendor while creating its context and pipelines
 	RealVendor::Scope realVendor(device.Get());
@@ -454,7 +586,10 @@ bool FrameGenerator::CreateContext()
 
 	if (auto result = XeFG::CreateContext(device.Get(), &newContext->handle); result != XEFGD_RESULT_SUCCESS)
 	{
-		Log::Error("XeFG CreateContext error: {}", result);
+		if (vulkan)
+			Log::Error("Vulkan feature {} XeFG CreateContext returned {}", featureId, result);
+		else
+			Log::Error("XeFG CreateContext error: {}", result);
 		return false;
 	}
 
@@ -467,19 +602,32 @@ bool FrameGenerator::CreateContext()
 	initParams.maxInterpolatedFrames = MaxFrames;
 	initParams.uiMode = settings.uiMode;
 
-	Log::Info("Creating XeFG context: {}x{}, format: {}, flags: {:X}, ui mode: {}, model: {}", settings.width,
-		settings.height, (uint32_t)settings.format, settings.initFlags, settings.uiMode, settings.model);
+	if (vulkan)
+		Log::Info("Vulkan feature {} creating XeFG context: {}x{}, format: {}, flags: {:X}, ui mode: {}, model: {}",
+			featureId, settings.width, settings.height, (uint32_t)settings.format, settings.initFlags, settings.uiMode,
+			settings.model);
+	else
+		Log::Info("Creating XeFG context: {}x{}, format: {}, flags: {:X}, ui mode: {}, model: {}", settings.width,
+			settings.height, (uint32_t)settings.format, settings.initFlags, settings.uiMode, settings.model);
 
 	// Init creates the network's pipelines
 	WaveMatrix::Use(settings.waveMatrix, settings.width, settings.height);
 
 	if (auto result = XeFG::Init(newContext->handle, initParams); result != XEFGD_RESULT_SUCCESS)
 	{
-		Log::Error("XeFG Init error: {}", result);
+		if (vulkan)
+			Log::Error("Vulkan feature {} XeFG Init returned {}", featureId, result);
+		else
+			Log::Error("XeFG Init error: {}", result);
 		return false;
 	}
 
 	context = std::move(newContext);
+	if (vulkan)
+	{
+		Log::Info("Vulkan feature {} XeFG context initialized", featureId);
+		MarkVulkanTransition("XeFG context initialized");
+	}
 	return true;
 }
 
@@ -514,7 +662,12 @@ void FrameGenerator::CaptureRealFrame(ID3D12GraphicsCommandList* cmdList, const 
 		createFailed = false;
 
 		if (context)
+		{
+			if (vulkan)
+				Log::Info("Vulkan feature {} settings changed; retiring prior XeFG context", featureId);
 			DeferredDestroy::Add(std::move(context));
+			MarkVulkanTransition("context settings changed");
+		}
 	}
 
 	if (!context && !createFailed)
@@ -577,8 +730,10 @@ void FrameGenerator::CaptureRealFrame(ID3D12GraphicsCommandList* cmdList, const 
 FrameGenerator::InterpolateResult FrameGenerator::Interpolate(ID3D12GraphicsCommandList* cmdList, D3D12_RESOURCE_DESC outputDesc,
 	uint32_t frameIndex, uint32_t frameCount, float time)
 {
-	if (!context || !context->pairValid)
-		return InterpolateResult::Skipped;
+	if (!context)
+		return InterpolateResult::NoContext;
+	if (!context->pairValid)
+		return InterpolateResult::MissingPair;
 
 	outputDesc.Format = settings.format;
 	outputDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
@@ -637,17 +792,41 @@ FrameGenerator::InterpolateResult FrameGenerator::Interpolate(ID3D12GraphicsComm
 	if (result > 0)
 	{
 		// Warnings, like prev and next areas differing after a dynamic resolution change
-		Log::Debug("XeFG Execute warning: {}, frame {}/{}", result, frameIndex, frameCount);
-		return InterpolateResult::Skipped;
+		const auto resultCode = static_cast<uint32_t>(result);
+		const bool logResult = !vulkan || diagnosticEvaluations || !hasWarningResult || lastWarningResult != resultCode;
+		if (vulkan)
+		{
+			hasWarningResult = true;
+			lastWarningResult = resultCode;
+		}
+		if (logResult && vulkan)
+			Log::Debug("Vulkan feature {} XeFG Execute warning: {}, frame {}/{}", featureId, result, frameIndex,
+				frameCount);
+		else if (logResult)
+			Log::Debug("XeFG Execute warning: {}, frame {}/{}", result, frameIndex, frameCount);
+		return InterpolateResult::Warning;
 	}
 
-	Log::Error("XeFG Execute error: {}, frame {}/{}", result, frameIndex, frameCount);
+	const auto resultCode = static_cast<uint32_t>(result);
+	const bool logResult = !vulkan || diagnosticEvaluations || !hasErrorResult || lastErrorResult != resultCode;
+	if (vulkan)
+	{
+		hasErrorResult = true;
+		lastErrorResult = resultCode;
+	}
+	if (logResult && vulkan)
+		Log::Error("Vulkan feature {} XeFG Execute returned error: {}, frame {}/{}", featureId, result, frameIndex,
+			frameCount);
+	else if (logResult)
+		Log::Error("XeFG Execute error: {}, frame {}/{}", result, frameIndex, frameCount);
 	context->pairValid = false;
 	return InterpolateResult::Failed;
 }
 
 NGXResult FrameGenerator::Evaluate(ID3D12GraphicsCommandList* cmdList, const NGXParameter& params)
 {
+	BeginVulkanEvaluation(params);
+
 	auto backbuffer = params.GetOr<ID3D12Resource*>("DLSSG.Backbuffer", nullptr);
 	auto output = params.GetOr<ID3D12Resource*>("DLSSG.OutputInterpolated", nullptr);
 	auto outputReal = params.GetOr<ID3D12Resource*>("DLSSG.OutputReal", nullptr);
@@ -677,6 +856,10 @@ NGXResult FrameGenerator::Evaluate(ID3D12GraphicsCommandList* cmdList, const NGX
 	if (!backbuffer || !output)
 	{
 		Log::Error("Missing backbuffer or output");
+		if (vulkan)
+			++invalidParameterCount;
+		LogVulkanEvaluation("evaluation returned invalid parameter: missing backbuffer or output", context && context->pairValid);
+		MaybeLogPeriodicVulkanOutcomeSummary();
 		return NGX_FAIL_INVALID_PARAMETER;
 	}
 
@@ -692,8 +875,12 @@ NGXResult FrameGenerator::Evaluate(ID3D12GraphicsCommandList* cmdList, const NGX
 
 	if (!params.GetOr<uint32_t>("DLSSG.EnableInterp", 1))
 	{
+		if (vulkan)
+			++interpolationDisabledCount;
 		if (context)
 			context->pairValid = false;
+		LogVulkanEvaluation("interpolation disabled: early return; no interpolated-output copy", false);
+		MaybeLogPeriodicVulkanOutcomeSummary();
 
 		return NGX_SUCCESS;
 	}
@@ -702,6 +889,11 @@ NGXResult FrameGenerator::Evaluate(ID3D12GraphicsCommandList* cmdList, const NGX
 		!params.GetOr<ID3D12Resource*>("DLSSG.MVecs", nullptr))
 	{
 		Log::Error("Missing depth or motion vectors");
+		if (vulkan)
+			++invalidParameterCount;
+		LogVulkanEvaluation("evaluation returned invalid parameter: missing depth or motion vectors",
+			context && context->pairValid);
+		MaybeLogPeriodicVulkanOutcomeSummary();
 		return NGX_FAIL_INVALID_PARAMETER;
 	}
 
@@ -717,7 +909,7 @@ NGXResult FrameGenerator::Evaluate(ID3D12GraphicsCommandList* cmdList, const NGX
 			settings.uiMode != XEFGD_UI_MODE_AUTO, settings.model == XeFGXmxModel, settings.waveMatrix, context == nullptr,
 			settings.format == DXGI_FORMAT_R16G16B16A16_FLOAT });
 	}
-
+	const bool pairValid = context && context->pairValid;
 	const auto result = Interpolate(cmdList, output->GetDesc(), frameIndex, frameCount, time);
 
 	// Without a usable pair (first frame, reset) the real frame is shown again, that's not an error
@@ -725,6 +917,7 @@ NGXResult FrameGenerator::Evaluate(ID3D12GraphicsCommandList* cmdList, const NGX
 		Copy(cmdList, output, OutputState, context->outputs[frameIndex - 1].Get(), OutputState);
 	else
 		Copy(cmdList, output, OutputState, backbuffer, BackbufferState);
+	RecordVulkanOutcome(result, pairValid);
 
 	if (outputReal)
 		DrawProgressBar(cmdList, output, progress.done, progress.total);
