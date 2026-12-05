@@ -43,6 +43,52 @@ static NGXResult CreateFrameGenerator(ID3D12Device* device, NGXHandle** handle, 
 	return NGX_SUCCESS;
 }
 
+static uint64_t VulkanRetireDelay()
+{
+	static const uint64_t delay = []
+		{
+			char value[32]{};
+			const DWORD length = GetEnvironmentVariableA("DLSSG_TO_XEFG_VK_RETIRE_DELAY", value, (DWORD)sizeof(value));
+			if (!length)
+			{
+				Log::Info("Vulkan retired-generator delay: {} evaluations (default)", DeferredDestroy::Delay);
+				return DeferredDestroy::Delay;
+			}
+
+			if (length < sizeof(value) - 1 && std::string_view(value) == "128")
+			{
+				Log::Info("Vulkan retired-generator delay: 128 evaluations (DLSSG_TO_XEFG_VK_RETIRE_DELAY=128; experiment)");
+				return uint64_t{ 128 };
+			}
+
+			if (length < sizeof(value) - 1 && std::string_view(value) == "32")
+			{
+				Log::Info("Vulkan retired-generator delay: 32 evaluations (DLSSG_TO_XEFG_VK_RETIRE_DELAY=32)");
+				return DeferredDestroy::Delay;
+			}
+
+			Log::Warn("Vulkan retired-generator delay setting is invalid or unsupported; using {} evaluations",
+				DeferredDestroy::Delay);
+			return DeferredDestroy::Delay;
+		}();
+	return delay;
+}
+
+static NGXResult ReleaseFeature(NGXHandle* handle, bool vulkan)
+{
+	if (!handle)
+		return NGX_FAIL_INVALID_PARAMETER;
+
+	auto feature = static_cast<FeatureHandle*>(handle);
+	const auto delay = vulkan ? VulkanRetireDelay() : DeferredDestroy::Delay;
+	if (vulkan)
+		feature->generator->OnVulkanFeatureRelease(delay);
+	DeferredDestroy::Add(std::move(feature->generator), delay);
+	delete feature;
+
+	return NGX_SUCCESS;
+}
+
 NGX_EXPORT NGXResult NVSDK_NGX_D3D12_Init(unsigned long long, const wchar_t*, ID3D12Device*, const void*, uint32_t)
 {
 	return Init();
@@ -102,14 +148,7 @@ NGX_EXPORT NGXResult NVSDK_NGX_D3D12_CreateFeature(ID3D12GraphicsCommandList* cm
 
 NGX_EXPORT NGXResult NVSDK_NGX_D3D12_ReleaseFeature(NGXHandle* handle)
 {
-	if (!handle)
-		return NGX_FAIL_INVALID_PARAMETER;
-
-	auto feature = static_cast<FeatureHandle*>(handle);
-	DeferredDestroy::Add(std::move(feature->generator));
-	delete feature;
-
-	return NGX_SUCCESS;
+	return ReleaseFeature(handle, false);
 }
 
 NGX_EXPORT NGXResult NVSDK_NGX_D3D12_EvaluateFeature(ID3D12GraphicsCommandList* cmdList, const NGXHandle* handle,
@@ -298,7 +337,7 @@ NGX_EXPORT NGXResult NVSDK_NGX_VULKAN_CreateFeature(VkCommandBuffer cmdBuffer, u
 	return NVSDK_NGX_VULKAN_CreateFeature1(vulkanInfo.device, cmdBuffer, feature, params, handle);
 }
 
-NGX_EXPORT NGXResult NVSDK_NGX_VULKAN_ReleaseFeature(NGXHandle* handle) { return NVSDK_NGX_D3D12_ReleaseFeature(handle); }
+NGX_EXPORT NGXResult NVSDK_NGX_VULKAN_ReleaseFeature(NGXHandle* handle) { return ReleaseFeature(handle, true); }
 
 NGX_EXPORT NGXResult NVSDK_NGX_VULKAN_EvaluateFeature(VkCommandBuffer cmdBuffer, const NGXHandle* handle,
 	NGXParameter* params, void*)
